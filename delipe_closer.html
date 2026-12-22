@@ -1085,6 +1085,16 @@ footer{text-align:center;padding:1.5rem 0 2rem;font-size:12px;color:rgba(255,255
 </div>
 
 <div style="margin-top:1rem">
+  <div class="export-card">
+    <div class="export-info"><h3>Relatorio de vendas e comissao (ano)</h3>
+      <p>Mes a mes: cada venda paga, valor, % aplicado, comissao gerada, bonus e campanha do trimestre.</p></div>
+    <button class="export-btn" id="btn-rel-vendas" onclick="gerarRelatorioVendasPDF()">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="14" y2="17"/></svg>
+      Gerar relatorio</button>
+  </div>
+</div>
+
+<div style="margin-top:1rem">
   <div class="export-card" style="flex-direction:column;align-items:flex-start;gap:14px">
     <div style="display:flex;align-items:center;justify-content:space-between;width:100%;flex-wrap:wrap;gap:10px">
       <div class="export-info">
@@ -1121,6 +1131,10 @@ var leadId = 0;
 var CANAIS   = ['Trafego Pago','Evento','SDR','Base','Indicacao'];
 var SDRS     = ['LUCAS','ADRIELLE','CLEITO','PAULO','VINI','DAVID','SABRINA','GABRIEL','CLEITON','GREISON','DANILO','MAURICIO','OUTRO'];
 var CLOSERS  = ['Lucas','Gabriel'];
+// Usuarios pre-cadastrados no codigo (login por email + senha, criados no 1o acesso)
+var SEED_USERS = {
+  'danilo@delipe.com': { nome:'Danilo', senha:'admin123', perfil:'admin' }
+};
 // Mapeamento email -> nome SDR para filtrar leads
 var SDR_EMAILS = {
   'adrielle@delipe.com': 'ADRIELLE',
@@ -2451,7 +2465,7 @@ async function carregarListaClosers(){
     var usuarios = [];
     snap.forEach(function(d){
       var u = d.data();
-      if(u.email && !u.excluido && u.perfil !== 'sdr') usuarios.push(u);
+      if(u.email && u.perfil !== 'sdr') usuarios.push(u);
     });
     // Ordenar por nome
     usuarios.sort(function(a,b){ return (a.nome||'').localeCompare(b.nome||''); });
@@ -2468,7 +2482,7 @@ async function carregarListaClosers(){
     var sdrs = [];
     snap.forEach(function(d){
       var u = d.data();
-      if(u.email && !u.excluido && u.perfil === 'sdr') sdrs.push(u);
+      if(u.email && u.perfil === 'sdr') sdrs.push(u);
     });
     if(sdrs.length > 0){
       var sep = document.createElement('option');
@@ -2926,6 +2940,274 @@ function exportarPDF(){
   setTimeout(function(){document.querySelectorAll('.rm-lead-btn,.add-lead-btn').forEach(function(b){b.style.visibility='';});},600);
 }
 
+// ==================== RELATORIO ANUAL DE VENDAS E COMISSAO (PDF) ====================
+async function gerarRelatorioVendasPDF(){
+  if(!window._fb || !currentUser){ alert('Firebase nao conectado. Recarregue a pagina.'); return; }
+  var btn = document.getElementById('btn-rel-vendas');
+  if(btn){ btn.disabled = true; btn.textContent = 'Gerando...'; }
+  try{
+    var fb = window._fb;
+    var emailKey = emailKeyAtivo();
+    var ma = getMesAno();
+    var ano = String(ma.ano);
+    var MESES_PT = ['Janeiro','Fevereiro','Marco','Abril','Maio','Junho','Julho','Agosto','Setembro','Outubro','Novembro','Dezembro'];
+    var nomeCloser = (document.getElementById('nome-closer') ? document.getElementById('nome-closer').value.trim() : '') || emailAtivo();
+
+    // ---- 1. Carregar os 12 meses do ano ----
+    var porMes = [];
+    for(var i=0;i<12;i++){
+      var arr = [];
+      try{
+        var snap = await fb.getDoc(fb.doc(fb.db,'leads',emailKey+'__'+MESES_PT[i]+'_'+ano));
+        if(snap.exists() && snap.data().leads) arr = snap.data().leads;
+      }catch(e){ /* mes sem dados */ }
+      porMes.push(arr);
+    }
+
+    // ---- 2. Campanha trimestral: recorrencias e BI pagos por trimestre ----
+    var META_REC = 15, BONUS_REC = 15000, META_BI = 9, BONUS_BI = 5000;
+    var campanha = [];   // 4 trimestres
+    for(var q=0;q<4;q++){
+      var recM=[0,0,0], biM=[0,0,0];
+      for(var k=0;k<3;k++){
+        porMes[q*3+k].forEach(function(l){
+          if(l.status!=='Vendido' || l.pago!=='Pago') return;
+          if((l.mrrServ||0)>0 || (l.mrrBi||0)>0) recM[k]++;
+          if((l.mrrBi||0)>0) biM[k]++;
+        });
+      }
+      var acR=[],acB=[],tR=0,tB=0;
+      for(var z=0;z<3;z++){ tR+=recM[z]; tB+=biM[z]; acR.push(tR); acB.push(tB); }
+      function bonusMes(acum, meta, valor){
+        return [0,1,2].map(function(x){ return (acum[x]>=meta && (x===0 || acum[x-1]<meta)) ? valor : 0; });
+      }
+      campanha.push({
+        rec:recM, acumRec:acR, bonusRec:bonusMes(acR,META_REC,BONUS_REC),
+        bi:biM,  acumBi:acB,  bonusBi:bonusMes(acB,META_BI,BONUS_BI)
+      });
+    }
+
+    // ---- 3. Comissao de uma venda, dado o canal e o nivel ----
+    function comissaoDaVenda(l, nivel){
+      var p = PARAMS.comissao[l.canal] || PARAMS.comissao['Trafego Pago'];
+      var pM = nivel==='abaixo'?0:(nivel==='ideal'?p.mrrIdeal:p.mrrMin);
+      var pP = nivel==='abaixo'?0:(nivel==='ideal'?p.prodIdeal:p.prodMin);
+      var pJ = nivel==='abaixo'?0:(nivel==='ideal'?p.projIdeal:p.projMin);
+      var mrrServ=l.mrrServ||0, mrrBi=l.mrrBi||0, impl=l.impl||0;
+      var valProd=(l.evento||0)+(l.produto||0), proj=l.projetoPersonalizado||0;
+      var taxaProd = pP;
+      if(l.servico==='Delipe One') taxaProd = (l.canal==='Evento'||l.canal==='Trafego Pago') ? 0.025 : 0.05;
+      var com = mrrServ*pM + mrrBi*pM + valProd*taxaProd + proj*pJ;
+      return {
+        valorTotal: mrrServ+mrrBi+valProd+impl+proj,
+        baseComissionavel: mrrServ+mrrBi+valProd+proj,
+        impl: impl,
+        comissao: com,
+        pM:pM, pProd:taxaProd, pJ:pJ,
+        temMrr: (mrrServ+mrrBi)>0, temProd: valProd>0, temProj: proj>0
+      };
+    }
+
+    // ---- 4. Bonus qualitativos do mes ----
+    function bonusQualitativos(ls){
+      var vend = ls.filter(function(l){return l.status==='Vendido';});
+      var leadsQual = ls.filter(function(l){
+        if(l.qualificacao==='Qualificado'||l.qualificacao==='Qualificado+') return true;
+        if(l.qualificacao==='Desqualificado'&&l.status==='Vendido'&&l.pago==='Pago') return true;
+        return false;
+      }).length;
+      var cnpjs={};
+      vend.forEach(function(l){ cnpjs[(l.cnpj&&l.cnpj.trim())?l.cnpj.trim():('x'+(l.empresa||Math.random()))]=1; });
+      var conv = leadsQual>0 ? Object.keys(cnpjs).length/leadsQual : 0;
+      var vIndic = vend.filter(function(l){return l.canal==='Indicacao';}).length;
+      var vS = vend.filter(function(l){return l.servico!=='BI' && (l.mrrServ||0)>0;});
+      var vB = vend.filter(function(l){return l.servico==='BI' && (l.mrrBi||0)>0;});
+      var tkS = vS.length? vS.reduce(function(s,l){return s+(l.mrrServ||0);},0)/vS.length : 0;
+      var tkB = vB.length? vB.reduce(function(s,l){return s+(l.mrrBi||0);},0)/vB.length : 0;
+      var itens = [
+        {label:PARAMS.bonus.conversao.label, ok:conv>=0.4,    val:PARAMS.bonus.conversao.val},
+        {label:PARAMS.bonus.indicacao.label, ok:vIndic>=4,    val:PARAMS.bonus.indicacao.val},
+        {label:PARAMS.bonus.mrrTicket.label, ok:tkS>=4500,    val:PARAMS.bonus.mrrTicket.val},
+        {label:PARAMS.bonus.mrrbi.label,     ok:tkB>=1500,    val:PARAMS.bonus.mrrbi.val}
+      ];
+      var tot = itens.reduce(function(s,b){ return s + (b.ok?b.val:0); }, 0);
+      return {itens:itens, total:tot};
+    }
+
+    function pct(v){ return (v*100).toFixed(1).replace('.',',')+'%'; }
+
+    // ---- 5. Montar o relatorio ----
+    var totAnoVendido=0, totAnoComissao=0, totAnoBonus=0, totAnoCampanha=0, totAnoVendas=0;
+    var corpo = '';
+    var resumoLinhas = '';
+
+    for(var mi=0; mi<12; mi++){
+      var ls = porMes[mi];
+      var pagos = ls.filter(function(l){ return l.status==='Vendido' && l.pago==='Pago'; });
+      var naoPagos = ls.filter(function(l){ return l.status==='Vendido' && l.pago!=='Pago'; });
+      if(pagos.length===0 && naoPagos.length===0) continue;
+
+      var totalPagoMes = pagos.reduce(function(s,l){
+        return s+(l.mrrServ||0)+(l.mrrBi||0)+(l.evento||0)+(l.impl||0)+(l.produto||0)+(l.projetoPersonalizado||0);
+      },0);
+      var gatilho = totalPagoMes >= PARAMS.totalMin;
+      var nivel = gatilho ? (totalPagoMes >= PARAMS.totalIdeal ? 'ideal' : 'min') : 'abaixo';
+
+      var linhas='', comissaoMes=0;
+      pagos.sort(function(a,b){ return (b.mrrServ||0)+(b.mrrBi||0) - ((a.mrrServ||0)+(a.mrrBi||0)); });
+      pagos.forEach(function(l){
+        var r = comissaoDaVenda(l, nivel);
+        comissaoMes += r.comissao;
+        var taxas=[];
+        if(r.temMrr)  taxas.push('MRR '+pct(r.pM));
+        if(r.temProd) taxas.push('Produto '+pct(r.pProd));
+        if(r.temProj) taxas.push('Projeto '+pct(r.pJ));
+        var efet = r.valorTotal>0 ? r.comissao/r.valorTotal : 0;
+        linhas += '<tr>'
+          +'<td>'+(l.empresa||l.nome||'(sem nome)')+'</td>'
+          +'<td>'+(l.servico||'—')+'</td>'
+          +'<td>'+(l.canal||'—')+'</td>'
+          +'<td class="n">'+fmt(r.valorTotal)+'</td>'
+          +'<td class="n">'+(r.impl?fmt(r.impl):'—')+'</td>'
+          +'<td class="n">'+fmt(r.baseComissionavel)+'</td>'
+          +'<td class="c">'+(taxas.length?taxas.join('<br>'):'—')+'</td>'
+          +'<td class="c">'+pct(efet)+'</td>'
+          +'<td class="n v">'+fmt(r.comissao)+'</td>'
+          +'</tr>';
+      });
+
+      var bq = bonusQualitativos(ls);
+      var q = Math.floor(mi/3), pos = mi%3;
+      var campBruto = campanha[q].bonusRec[pos] + campanha[q].bonusBi[pos];
+      // Sem o gatilho de R$ 70.000 pagos no mes, nada e liberado — nem comissao, nem bonus
+      var bonusMes = gatilho ? bq.total : 0;
+      var campMes  = gatilho ? campBruto : 0;
+      var totalMes = comissaoMes + bonusMes + campMes;
+
+      totAnoVendido += totalPagoMes; totAnoComissao += comissaoMes;
+      totAnoBonus += bonusMes; totAnoCampanha += campMes; totAnoVendas += pagos.length;
+
+      var nivelTxt = nivel==='abaixo'
+        ? 'Gatilho de R$ '+PARAMS.totalMin.toLocaleString('pt-BR')+' pagos nao atingido — nada liberado neste mes'
+          + ((bq.total||campBruto) ? ' (ficaram de fora '+fmt(bq.total+campBruto)+' em bonus)' : '')
+        : (nivel==='ideal' ? 'Meta ideal (percentual ideal aplicado)' : 'Meta minima (percentual minimo aplicado)');
+
+      corpo += '<section>'
+        +'<h2>'+MESES_PT[mi]+' de '+ano+'</h2>'
+        +'<div class="kpis">'
+          +'<div class="kpi"><span>Vendas pagas</span><b>'+pagos.length+'</b></div>'
+          +'<div class="kpi"><span>Total vendido e pago</span><b>'+fmt(totalPagoMes)+'</b></div>'
+          +'<div class="kpi"><span>Comissao das vendas</span><b>'+fmt(comissaoMes)+'</b></div>'
+          +'<div class="kpi"><span>Bonus qualitativos</span><b>'+fmt(bonusMes)+'</b></div>'
+          +'<div class="kpi"><span>Campanha do trimestre</span><b>'+fmt(campMes)+'</b></div>'
+          +'<div class="kpi destaque"><span>Total a receber</span><b>'+fmt(totalMes)+'</b></div>'
+        +'</div>'
+        +'<p class="nivel">'+nivelTxt+'</p>'
+        + (pagos.length
+            ? '<table><thead><tr><th>Cliente</th><th>Servico</th><th>Canal</th><th class="n">Valor da venda</th><th class="n">Implantacao</th><th class="n">Base comissionavel</th><th class="c">% aplicado</th><th class="c">% efetivo</th><th class="n">Comissao</th></tr></thead>'
+              +'<tbody>'+linhas+'</tbody>'
+              +'<tfoot><tr><td colspan="3">TOTAL DO MES</td><td class="n">'+fmt(totalPagoMes)+'</td><td></td><td></td><td></td><td></td><td class="n v">'+fmt(comissaoMes)+'</td></tr></tfoot></table>'
+            : '<p class="vazio">Nenhuma venda paga neste mes.</p>')
+        + (naoPagos.length ? '<p class="pend">Vendas fechadas e ainda nao pagas: '+naoPagos.length+' — '
+            +fmt(naoPagos.reduce(function(s,l){return s+(l.mrrServ||0)+(l.mrrBi||0)+(l.evento||0)+(l.impl||0)+(l.produto||0)+(l.projetoPersonalizado||0);},0))
+            +' (nao entram na comissao confirmada)</p>' : '')
+        + (bonusMes ? '<p class="bon">Bonus qualitativos atingidos: '+bq.itens.filter(function(b){return b.ok;}).map(function(b){return b.label+' ('+fmt(b.val)+')';}).join(' · ')+'</p>' : '')
+        + (campMes ? '<p class="bon">Campanha do trimestre batida neste mes: '
+            +(campanha[q].bonusRec[pos]?('15 recorrencias — '+fmt(BONUS_REC)):'')
+            +(campanha[q].bonusRec[pos]&&campanha[q].bonusBi[pos]?' · ':'')
+            +(campanha[q].bonusBi[pos]?('9 Power BI — '+fmt(BONUS_BI)):'')+'</p>' : '')
+        +'</section>';
+
+      resumoLinhas += '<tr><td>'+MESES_PT[mi]+'</td><td class="n">'+pagos.length+'</td><td class="n">'+fmt(totalPagoMes)
+        +'</td><td class="n">'+fmt(comissaoMes)+'</td><td class="n">'+fmt(bonusMes)+'</td><td class="n">'+fmt(campMes)
+        +'</td><td class="n v">'+fmt(totalMes)+'</td></tr>';
+    }
+
+    if(!corpo){
+      alert('Nenhuma venda encontrada em '+ano+' para '+nomeCloser+'.');
+      return;
+    }
+
+    // ---- 6. Campanha por trimestre (quadro) ----
+    var nomesTri = ['Q1 (Jan-Mar)','Q2 (Abr-Jun)','Q3 (Jul-Set)','Q4 (Out-Dez)'];
+    var triHtml = campanha.map(function(c, qi){
+      var totR=c.acumRec[2], totB2=c.acumBi[2];
+      if(totR===0 && totB2===0) return '';
+      return '<tr><td>'+nomesTri[qi]+'</td>'
+        +'<td class="n">'+totR+' / '+META_REC+'</td>'
+        +'<td class="n">'+(totR>=META_REC?fmt(BONUS_REC):'—')+'</td>'
+        +'<td class="n">'+totB2+' / '+META_BI+'</td>'
+        +'<td class="n">'+(totB2>=META_BI?fmt(BONUS_BI):'—')+'</td>'
+        +'<td class="n v">'+fmt((totR>=META_REC?BONUS_REC:0)+(totB2>=META_BI?BONUS_BI:0))+'</td></tr>';
+    }).join('');
+
+    var totalAnoGeral = totAnoComissao + totAnoBonus + totAnoCampanha;
+    var hoje = new Date().toLocaleDateString('pt-BR');
+
+    var html = '<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8">'
+      +'<title>Relatorio de Vendas e Comissao — '+nomeCloser+' — '+ano+'</title>'
+      +'<style>'
+      +'@page{size:A4 landscape;margin:12mm}'
+      +'*{box-sizing:border-box}'
+      +'body{font-family:Inter,Helvetica,Arial,sans-serif;color:#111;margin:0;padding:24px;background:#fff;font-size:11px}'
+      +'h1{font-size:20px;margin:0 0 4px}'
+      +'.cab{border-bottom:2px solid #c9a227;padding-bottom:10px;margin-bottom:18px}'
+      +'.cab p{margin:2px 0;color:#555;font-size:11px}'
+      +'h2{font-size:14px;margin:0 0 10px;padding-bottom:5px;border-bottom:1px solid #ddd}'
+      +'section{margin-bottom:26px;page-break-inside:avoid}'
+      +'table{width:100%;border-collapse:collapse;margin-top:8px}'
+      +'th,td{border:1px solid #ddd;padding:5px 7px;text-align:left;vertical-align:top}'
+      +'th{background:#f4f1e8;font-weight:700;font-size:10px}'
+      +'td.n,th.n{text-align:right;white-space:nowrap}'
+      +'td.c,th.c{text-align:center}'
+      +'td.v{font-weight:700;color:#8a6d1a}'
+      +'tfoot td{background:#faf7ef;font-weight:700}'
+      +'.kpis{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px}'
+      +'.kpi{border:1px solid #e3e3e3;border-radius:6px;padding:6px 10px;min-width:120px}'
+      +'.kpi span{display:block;font-size:9px;color:#777;text-transform:uppercase;letter-spacing:.4px}'
+      +'.kpi b{font-size:13px}'
+      +'.kpi.destaque{border-color:#c9a227;background:#fdfaf0}'
+      +'.nivel{margin:4px 0;font-size:10px;color:#666;font-style:italic}'
+      +'.pend{margin:6px 0 0;font-size:10px;color:#a05a00}'
+      +'.bon{margin:4px 0 0;font-size:10px;color:#0d6b4f}'
+      +'.vazio{color:#888;font-style:italic}'
+      +'.resumo{page-break-before:always}'
+      +'.aviso{margin-top:14px;font-size:9px;color:#888;line-height:1.5}'
+      +'@media print{body{padding:0}.noprint{display:none}}'
+      +'.noprint{position:fixed;top:12px;right:12px}'
+      +'.noprint button{background:#c9a227;color:#fff;border:0;border-radius:6px;padding:10px 18px;font-size:13px;font-weight:600;cursor:pointer}'
+      +'</style></head><body>'
+      +'<div class="noprint"><button onclick="window.print()">Salvar em PDF</button></div>'
+      +'<div class="cab"><h1>Relatorio de Vendas e Comissao</h1>'
+      +'<p><b>Closer:</b> '+nomeCloser+' &nbsp;|&nbsp; <b>Ano:</b> '+ano+' &nbsp;|&nbsp; <b>Emitido em:</b> '+hoje+'</p>'
+      +'<p>Considera apenas leads com status <b>Vendido</b> e pagamento <b>Pago</b>. A implantacao soma no valor da venda, mas nao gera comissao.</p></div>'
+      + corpo
+      +'<section class="resumo"><h2>Resumo do ano — '+ano+'</h2>'
+      +'<table><thead><tr><th>Mes</th><th class="n">Vendas</th><th class="n">Vendido e pago</th><th class="n">Comissao</th><th class="n">Bonus qualit.</th><th class="n">Campanha</th><th class="n">Total</th></tr></thead>'
+      +'<tbody>'+resumoLinhas+'</tbody>'
+      +'<tfoot><tr><td>TOTAL</td><td class="n">'+totAnoVendas+'</td><td class="n">'+fmt(totAnoVendido)+'</td><td class="n">'+fmt(totAnoComissao)
+      +'</td><td class="n">'+fmt(totAnoBonus)+'</td><td class="n">'+fmt(totAnoCampanha)+'</td><td class="n v">'+fmt(totalAnoGeral)+'</td></tr></tfoot></table>'
+      + (triHtml ? '<h2 style="margin-top:22px">Campanha de recorrencias e Power BI por trimestre</h2>'
+          +'<table><thead><tr><th>Trimestre</th><th class="n">Recorrencias pagas</th><th class="n">Bonus 15 rec.</th><th class="n">Power BI pagos</th><th class="n">Bonus 9 BI</th><th class="n">Total</th></tr></thead><tbody>'
+          +triHtml+'</tbody></table>' : '')
+      +'<p class="aviso">Percentuais aplicados conforme o canal de origem de cada lead e o nivel de meta atingido no mes '
+      +'(gatilho de R$ '+PARAMS.totalMin.toLocaleString('pt-BR')+' pagos para liberar a comissao; R$ '+PARAMS.totalIdeal.toLocaleString('pt-BR')+' pagos para o percentual ideal). '
+      +'O percentual efetivo e a comissao dividida pelo valor total da venda, por isso fica abaixo do percentual aplicado quando a venda tem implantacao. '
+      +'O MRR de Power BI comissiona pelo mesmo percentual do canal do lead. Campanha do trimestre: 15 recorrencias = '+fmt(BONUS_REC)+' e 9 Power BI = '+fmt(BONUS_BI)+', contados por vendas pagas.</p>'
+      +'</section></body></html>';
+
+    var w = window.open('', '_blank');
+    if(!w){ alert('O navegador bloqueou a janela. Libere os pop-ups deste site e tente de novo.'); return; }
+    w.document.write(html);
+    w.document.close();
+  } catch(e){
+    console.error('Erro relatorio vendas:', e);
+    alert('Erro ao gerar o relatorio: '+e.message);
+  } finally {
+    if(btn){ btn.disabled = false; btn.textContent = 'Gerar relatorio'; }
+  }
+}
+
 // Definir mes e ano atual automaticamente
 (function(){
   var MESES = ['Janeiro','Fevereiro','Marco','Abril','Maio','Junho',
@@ -3097,12 +3379,6 @@ document.addEventListener('DOMContentLoaded', function(){
   }, 200);
 });
 
-function bloquearExcluido(){
-  window._fb.signOut(window._fb.auth);
-  alert('Seu acesso a este sistema foi removido. Fale com o administrador.');
-  window.location.reload();
-}
-
 function fazerLoginGoogle(){
   if(!window._fb){
     var t=0;
@@ -3138,7 +3414,6 @@ function _doLogin(){
             },{merge:true});
             user._perfil = perfilAuto;
           } else {
-            if(snap.data().excluido){ bloquearExcluido(); return; }
             user._perfil = snap.data().perfil || 'closer';
           }
           mostrarAppComPerfil(user);
@@ -3185,7 +3460,6 @@ function iniciarFirebaseAuth(){
                 },{merge:true});
                 user._perfil = perfilAuto;
               } else {
-                if(snap.data().excluido){ bloquearExcluido(); return; }
                 user._perfil = snap.data().perfil || 'closer';
               }
               mostrarAppComPerfil(user);
@@ -3229,7 +3503,6 @@ function iniciarFirebaseAuth(){
           return;
         }
         var data=snap.data();
-        if(data.excluido){ window._handlingEmailLogin = false; bloquearExcluido(); return; }
         user._perfil = data.perfil||'closer';
         // Verificar mustChangePassword — aplica a qualquer provider exceto Google
         var isGoogle = user.providerData && user.providerData.some(function(p){return p.providerId==='google.com';});
@@ -3266,7 +3539,7 @@ async function carregarUsuarios(forceLoad){
     var usuarios = [];
     snap.forEach(function(d){ 
       var data = d.data();
-      if(data.email && !data.excluido) usuarios.push(Object.assign({id:d.id},data)); 
+      if(data.email) usuarios.push(Object.assign({id:d.id},data)); 
     });
     PERFIS_CACHE = {};
     usuarios.forEach(function(u){ PERFIS_CACHE[u.email] = u; });
@@ -3381,18 +3654,8 @@ async function excluirUsuario(email, nome){
   }
   try {
     var fb = window._fb;
-    var alvo = String(email).trim().toLowerCase();
-    var todos = await fb.getDocs(fb.collection(fb.db,'usuarios'));
-    var ids = [];
-    todos.forEach(function(d){
-      if(String(d.data().email||'').trim().toLowerCase() === alvo) ids.push(d.id);
-    });
-    if(!ids.length) throw new Error('cadastro nao encontrado.');
-    var chaveLogin = alvo.replace(/[^a-zA-Z0-9]/g,'_');
-    if(ids.indexOf(chaveLogin) < 0) ids.push(chaveLogin);
-    for(var i=0;i<ids.length;i++){
-      await fb.setDoc(fb.doc(fb.db,'usuarios',ids[i]),{excluido:true},{merge:true});
-    }
+    var emailKey = email.replace(/[^a-zA-Z0-9]/g,'_');
+    await fb.deleteDoc(fb.doc(fb.db,'usuarios',emailKey));
     if(fb2){fb2.style.display='block';fb2.style.color='#1baf7a';fb2.textContent='Usuario '+( nome||email)+' excluido com sucesso.';}
     setTimeout(function(){if(fb2)fb2.style.display='none';},4000);
     await carregarUsuarios();
@@ -3429,7 +3692,7 @@ async function convidarUsuario(){
     if(isDelipe){
       // Usuario Google: apenas Firestore, sem Auth manual
       await fb.setDoc(fb.doc(fb.db,'usuarios',emailKey),{
-        email:email,nome:nome,perfil:perfil,excluido:false,criadoEm:Date.now()
+        email:email,nome:nome,perfil:perfil,criadoEm:Date.now()
       },{merge:true});
       fb2.style.display='block';fb2.style.color='#1baf7a';
       fb2.textContent='Usuario '+nome+' ('+perfil+') cadastrado! Ele entra com Google usando '+email+'.';
@@ -3451,7 +3714,7 @@ async function convidarUsuario(){
         if(errCode === 'EMAIL_EXISTS'){
           // Conta ja existe no Auth — apenas atualiza Firestore
           await fb.setDoc(fb.doc(fb.db,'usuarios',emailKey),{
-            email:email,nome:nome,perfil:perfil,excluido:false,mustChangePassword:false
+            email:email,nome:nome,perfil:perfil,mustChangePassword:false
           },{merge:true});
           fb2.style.display='block';fb2.style.color='#ff9940';
           fb2.textContent='Conta ja existe. Dados de perfil atualizados para '+nome+' ('+perfil+').';
@@ -3465,7 +3728,7 @@ async function convidarUsuario(){
       // Conta criada via REST — sessao do admin intacta
       // Salvar no Firestore com flag mustChangePassword
       await fb.setDoc(fb.doc(fb.db,'usuarios',emailKey),{
-        email:email,nome:nome,perfil:perfil,excluido:false,
+        email:email,nome:nome,perfil:perfil,
         mustChangePassword:true,criadoEm:Date.now()
       },{merge:true});
       // Montar mensagem de credenciais
@@ -3538,6 +3801,18 @@ function fazerLoginEmail(){
       var emailKey=user.email.replace(/[^a-zA-Z0-9]/g,'_');
       fb.getDoc(fb.doc(fb.db,'usuarios',emailKey)).then(function(snap){
         clearTimeout(loginTimeout);
+        var seed = SEED_USERS[user.email];
+        if(!snap.exists() && seed){
+          // Usuario pre-cadastrado no codigo: cria o registro no Firestore e segue
+          fb.setDoc(fb.doc(fb.db,'usuarios',emailKey),{
+            email:user.email, nome:seed.nome, perfil:seed.perfil,
+            mustChangePassword:false, criadoEm:Date.now()
+          },{merge:true}).catch(function(){});
+          user._perfil = seed.perfil;
+          window._handlingEmailLogin = false;
+          mostrarAppComPerfil(user);
+          return;
+        }
         if(!snap.exists()){
           erro.style.display='block';
           erro.textContent='Email nao cadastrado no sistema. Contate o admin (email: '+user.email+').';
@@ -3547,7 +3822,6 @@ function fazerLoginEmail(){
           return;
         }
         var data=snap.data();
-        if(data.excluido){ window._handlingEmailLogin = false; bloquearExcluido(); return; }
         user._perfil=data.perfil||'closer';
         window._handlingEmailLogin = false;
         // Verificar se precisa trocar senha
@@ -3569,6 +3843,25 @@ function fazerLoginEmail(){
     })
     .catch(function(e){
       clearTimeout(loginTimeout);
+      var seed = SEED_USERS[email];
+      if(seed && seed.senha === senha && !window._seedTentado &&
+         (e.code==='auth/user-not-found' || e.code==='auth/invalid-credential' || e.code==='auth/invalid-login-credentials')){
+        // Primeiro acesso de usuario pre-cadastrado: cria a conta no Auth e tenta de novo
+        window._seedTentado = true;
+        fetch('https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=AIzaSyC9ssu1QDyA4-iVP3Y3AeqHxCfywtOJS6g',{
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({email:email, password:seed.senha, returnSecureToken:false})
+        }).then(function(){
+          window._handlingEmailLogin = false;
+          btn.textContent='Entrar'; btn.disabled=false;
+          fazerLoginEmail();
+        }).catch(function(){
+          window._handlingEmailLogin = false;
+          btn.textContent='Entrar'; btn.disabled=false;
+          erro.style.display='block'; erro.textContent='Nao foi possivel criar o acesso. Tente novamente.';
+        });
+        return;
+      }
       var msg='Email ou senha incorretos.';
       if(e.code==='auth/too-many-requests') msg='Muitas tentativas. Tente mais tarde.';
       if(e.code==='auth/user-not-found'||e.code==='auth/invalid-credential') msg='Email ou senha incorretos.';
@@ -4103,7 +4396,7 @@ async function carregarHomeTime(){
     var closers = [];
     snapU.forEach(function(d){
       var u = d.data();
-      if(u.email && !u.excluido && u.perfil !== 'sdr') closers.push(u);
+      if(u.email && u.perfil !== 'sdr') closers.push(u);
     });
 
     var resultados = [];
