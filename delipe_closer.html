@@ -459,7 +459,7 @@ footer{text-align:center;padding:1.5rem 0 2rem;font-size:12px;color:rgba(255,255
   const provider = new GoogleAuthProvider();
 
   // Admins fixos
-  const ADMINS = ['lucas@delipe.com'];
+  const ADMINS = ['lucas@delipe.com','danilo@delipe.com'];
 
   // Expor globalmente
   window._fb = { auth, db, provider, signInWithPopup, signOut, onAuthStateChanged,
@@ -2451,7 +2451,7 @@ async function carregarListaClosers(){
     var usuarios = [];
     snap.forEach(function(d){
       var u = d.data();
-      if(u.email && u.perfil !== 'sdr') usuarios.push(u);
+      if(u.email && !u.excluido && u.perfil !== 'sdr') usuarios.push(u);
     });
     // Ordenar por nome
     usuarios.sort(function(a,b){ return (a.nome||'').localeCompare(b.nome||''); });
@@ -2468,7 +2468,7 @@ async function carregarListaClosers(){
     var sdrs = [];
     snap.forEach(function(d){
       var u = d.data();
-      if(u.email && u.perfil === 'sdr') sdrs.push(u);
+      if(u.email && !u.excluido && u.perfil === 'sdr') sdrs.push(u);
     });
     if(sdrs.length > 0){
       var sep = document.createElement('option');
@@ -3097,6 +3097,12 @@ document.addEventListener('DOMContentLoaded', function(){
   }, 200);
 });
 
+function bloquearExcluido(){
+  window._fb.signOut(window._fb.auth);
+  alert('Seu acesso a este sistema foi removido. Fale com o administrador.');
+  window.location.reload();
+}
+
 function fazerLoginGoogle(){
   if(!window._fb){
     var t=0;
@@ -3132,6 +3138,7 @@ function _doLogin(){
             },{merge:true});
             user._perfil = perfilAuto;
           } else {
+            if(snap.data().excluido){ bloquearExcluido(); return; }
             user._perfil = snap.data().perfil || 'closer';
           }
           mostrarAppComPerfil(user);
@@ -3178,6 +3185,7 @@ function iniciarFirebaseAuth(){
                 },{merge:true});
                 user._perfil = perfilAuto;
               } else {
+                if(snap.data().excluido){ bloquearExcluido(); return; }
                 user._perfil = snap.data().perfil || 'closer';
               }
               mostrarAppComPerfil(user);
@@ -3221,6 +3229,7 @@ function iniciarFirebaseAuth(){
           return;
         }
         var data=snap.data();
+        if(data.excluido){ window._handlingEmailLogin = false; bloquearExcluido(); return; }
         user._perfil = data.perfil||'closer';
         // Verificar mustChangePassword — aplica a qualquer provider exceto Google
         var isGoogle = user.providerData && user.providerData.some(function(p){return p.providerId==='google.com';});
@@ -3257,7 +3266,7 @@ async function carregarUsuarios(forceLoad){
     var usuarios = [];
     snap.forEach(function(d){ 
       var data = d.data();
-      if(data.email) usuarios.push(Object.assign({id:d.id},data)); 
+      if(data.email && !data.excluido) usuarios.push(Object.assign({id:d.id},data)); 
     });
     PERFIS_CACHE = {};
     usuarios.forEach(function(u){ PERFIS_CACHE[u.email] = u; });
@@ -3372,8 +3381,18 @@ async function excluirUsuario(email, nome){
   }
   try {
     var fb = window._fb;
-    var emailKey = email.replace(/[^a-zA-Z0-9]/g,'_');
-    await fb.deleteDoc(fb.doc(fb.db,'usuarios',emailKey));
+    var alvo = String(email).trim().toLowerCase();
+    var todos = await fb.getDocs(fb.collection(fb.db,'usuarios'));
+    var ids = [];
+    todos.forEach(function(d){
+      if(String(d.data().email||'').trim().toLowerCase() === alvo) ids.push(d.id);
+    });
+    if(!ids.length) throw new Error('cadastro nao encontrado.');
+    var chaveLogin = alvo.replace(/[^a-zA-Z0-9]/g,'_');
+    if(ids.indexOf(chaveLogin) < 0) ids.push(chaveLogin);
+    for(var i=0;i<ids.length;i++){
+      await fb.setDoc(fb.doc(fb.db,'usuarios',ids[i]),{excluido:true},{merge:true});
+    }
     if(fb2){fb2.style.display='block';fb2.style.color='#1baf7a';fb2.textContent='Usuario '+( nome||email)+' excluido com sucesso.';}
     setTimeout(function(){if(fb2)fb2.style.display='none';},4000);
     await carregarUsuarios();
@@ -3410,7 +3429,7 @@ async function convidarUsuario(){
     if(isDelipe){
       // Usuario Google: apenas Firestore, sem Auth manual
       await fb.setDoc(fb.doc(fb.db,'usuarios',emailKey),{
-        email:email,nome:nome,perfil:perfil,criadoEm:Date.now()
+        email:email,nome:nome,perfil:perfil,excluido:false,criadoEm:Date.now()
       },{merge:true});
       fb2.style.display='block';fb2.style.color='#1baf7a';
       fb2.textContent='Usuario '+nome+' ('+perfil+') cadastrado! Ele entra com Google usando '+email+'.';
@@ -3432,7 +3451,7 @@ async function convidarUsuario(){
         if(errCode === 'EMAIL_EXISTS'){
           // Conta ja existe no Auth — apenas atualiza Firestore
           await fb.setDoc(fb.doc(fb.db,'usuarios',emailKey),{
-            email:email,nome:nome,perfil:perfil,mustChangePassword:false
+            email:email,nome:nome,perfil:perfil,excluido:false,mustChangePassword:false
           },{merge:true});
           fb2.style.display='block';fb2.style.color='#ff9940';
           fb2.textContent='Conta ja existe. Dados de perfil atualizados para '+nome+' ('+perfil+').';
@@ -3446,7 +3465,7 @@ async function convidarUsuario(){
       // Conta criada via REST — sessao do admin intacta
       // Salvar no Firestore com flag mustChangePassword
       await fb.setDoc(fb.doc(fb.db,'usuarios',emailKey),{
-        email:email,nome:nome,perfil:perfil,
+        email:email,nome:nome,perfil:perfil,excluido:false,
         mustChangePassword:true,criadoEm:Date.now()
       },{merge:true});
       // Montar mensagem de credenciais
@@ -3528,6 +3547,7 @@ function fazerLoginEmail(){
           return;
         }
         var data=snap.data();
+        if(data.excluido){ window._handlingEmailLogin = false; bloquearExcluido(); return; }
         user._perfil=data.perfil||'closer';
         window._handlingEmailLogin = false;
         // Verificar se precisa trocar senha
@@ -4083,7 +4103,7 @@ async function carregarHomeTime(){
     var closers = [];
     snapU.forEach(function(d){
       var u = d.data();
-      if(u.email && u.perfil !== 'sdr') closers.push(u);
+      if(u.email && !u.excluido && u.perfil !== 'sdr') closers.push(u);
     });
 
     var resultados = [];
