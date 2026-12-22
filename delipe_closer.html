@@ -1147,7 +1147,8 @@ var SERVICOS = [
   'Assessoria Comercial','BI','Delipe One','Diag 360','Diag Comercial',
   'Ingresso','Marketing Comunicacao Visual','Marketing de Performance',
   'Site','Assessoria de Churn','Marketing Completo',
-  'Diagnostico M&A','Pacote de Eventos','Diagnostico de Marketing'
+  'Diagnostico M&A','Pacote de Eventos','Diagnostico de Marketing',
+  'Diag de Churn'
 ];
 var CARGOS   = ['CEO','Dono','Diretor','Gerente','Analista','TI','Outro'];
 var STATUS_REUNIAO_INICIAL  = ['—','Realizada/Avancou','Realizada/Nao avancou','Venda em ligacao','Inicial No-show','Cancelada','Aguardando nova data'];
@@ -2256,9 +2257,9 @@ function renderConfig(){
   if(sw){ sw.innerHTML=''; SERVICOS.forEach(function(s,i){
     var row=document.createElement('div'); row.style.cssText='display:flex;gap:8px;margin-bottom:6px;align-items:center';
     var inp=document.createElement('input'); inp.type='text'; inp.value=s;
-    inp.onchange=(function(idx){return function(){SERVICOS[idx]=this.value;recalc();};})(i);
+    inp.onchange=(function(idx){return function(){SERVICOS[idx]=this.value;renderLeads();recalc();salvarConfig();};})(i);
     var rmb=document.createElement('button'); rmb.className='rm-lead-btn'; rmb.textContent='x';
-    rmb.onclick=(function(idx){return function(){SERVICOS.splice(idx,1);renderConfig();recalc();salvarConfig();};})(i);
+    rmb.onclick=(function(idx){return function(){SERVICOS.splice(idx,1);renderConfig();renderLeads();recalc();salvarConfig();};})(i);
     row.appendChild(inp); row.appendChild(rmb); sw.appendChild(row);
   });}
 
@@ -2308,7 +2309,14 @@ function alterarPago(leadId, novoPago){
 
 function addServico(){
   var n=prompt('Nome do servico/produto:');
-  if(n&&n.trim()){ SERVICOS.push(n.trim()); renderConfig(); salvarConfig(); }
+  if(!n || !n.trim()) return;
+  var nome = n.trim();
+  var jaExiste = SERVICOS.some(function(s){ return s.toLowerCase() === nome.toLowerCase(); });
+  if(jaExiste){ alert('O servico "'+nome+'" ja esta na lista.'); return; }
+  SERVICOS.push(nome);
+  renderConfig();
+  renderLeads();   // reconstroi os selects de Servico / Produto no funil
+  salvarConfig();
 }
 function addCargo(){
   var n=prompt('Nome do cargo:');
